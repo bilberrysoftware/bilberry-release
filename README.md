@@ -60,7 +60,7 @@ and Graham review.
 | `sub` | `repo:bilberrysoftware/bilberry-release:environment:apt-test-signing` |
 | `job_workflow_ref` | `bilberrysoftware/bilberry-release/.github/workflows/apt-release-sign.yml@refs/heads/main` |
 | `workflow_ref` | `bilberrysoftware/bilberry-release/.github/workflows/apt-release-sign.yml@refs/heads/main` |
-| `job_workflow_sha` / `workflow_sha` | Workflow commit pin: `WORKFLOW_SHA_PLACEHOLDER` (pin this exact commit; any commit that changes the workflow file requires a new audited pin. README-only commits do not change the workflow file.) |
+| `job_workflow_sha` / `workflow_sha` | Workflow commit pin: `79469fbae3d0be33c1869d784f3fed6060a5037d` (pin this exact commit; any commit that changes the workflow file requires a new audited pin. README-only commits do not change the workflow file.) |
 | `ref` | `refs/heads/main` |
 | `event_name` | `workflow_dispatch` |
 | `runner_environment` | `github-hosted` |
