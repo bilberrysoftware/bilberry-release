@@ -233,7 +233,9 @@ jobs:
                       except RuntimeError as error:
                           if "code=approval_required" in str(error):
                               print("waiting for signer-side approval of the candidate digest")
-                              time.sleep(poll_seconds)
+                              # Respect the signer rate limit while human approval is
+                              # pending; a failed approval attempt does not consume jti.
+                              time.sleep(max(poll_seconds, 12))
                               continue
                           raise
                   if signed is None:
