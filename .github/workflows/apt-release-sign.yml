@@ -212,20 +212,32 @@ jobs:
                   expected_fingerprint = candidate.get("expected_key_fingerprint", "")
                   if not expected_fingerprint:
                       raise RuntimeError("AM did not provide the expected publisher key fingerprint")
-                  oidc_token = github_oidc_token(signer_context)
                   idempotency_key = f"{require('RUN_ID')}-{os.environ.get('RUN_ATTEMPT', '1')}-{publication_id}-{sha256[:16]}"
-                  signer_headers = {
-                      "Authorization": "Bearer " + oidc_token,
-                      "Idempotency-Key": idempotency_key,
-                  }
-                  signed = http_json(signer_context, "POST", f"{signer_base}/v1/apt-release-signatures", signer_headers, {
-                      "schema": "bilberry.apt.release-signature.v1",
-                      "channel": os.environ.get("CHANNEL", "test").strip() or "test",
-                      "suite": suite,
-                      "release_sha256": sha256,
-                      "release_sha512": sha512,
-                      "release_base64": candidate["release_base64"],
-                  })
+                  signed = None
+                  while time.monotonic() < deadline:
+                      oidc_token = github_oidc_token(signer_context)
+                      signer_headers = {
+                          "Authorization": "Bearer " + oidc_token,
+                          "Idempotency-Key": idempotency_key,
+                      }
+                      try:
+                          signed = http_json(signer_context, "POST", f"{signer_base}/v1/apt-release-signatures", signer_headers, {
+                              "schema": "bilberry.apt.release-signature.v1",
+                              "channel": os.environ.get("CHANNEL", "test").strip() or "test",
+                              "suite": suite,
+                              "release_sha256": sha256,
+                              "release_sha512": sha512,
+                              "release_base64": candidate["release_base64"],
+                          })
+                          break
+                      except RuntimeError as error:
+                          if "code=approval_required" in str(error):
+                              print("waiting for signer-side approval of the candidate digest")
+                              time.sleep(poll_seconds)
+                              continue
+                          raise
+                  if signed is None:
+                      raise RuntimeError("timed out waiting for signer-side approval")
                   if signed.get("release_sha256") != sha256 or signed.get("release_sha512") != sha512:
                       raise RuntimeError("signer response digest mismatch")
                   if signed.get("key_fingerprint") != expected_fingerprint:
