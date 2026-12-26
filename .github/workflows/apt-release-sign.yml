@@ -1,0 +1,283 @@
+name: APT release signing
+
+# Public workflow-only repository. No third-party actions are used here; if any
+# action is added later it must be pinned to a full commit SHA and reviewed.
+# The only GitHub-stored credentials are the protected-environment secrets
+# AM_PUBLISH_API_KEY (publish-scoped AM API key) and optional CA PEMs; there
+# are no signing keys or signing secrets in this repository or in GitHub.
+
+on:
+  workflow_dispatch:
+    inputs:
+      registry_id:
+        description: AM registry id
+        required: false
+        type: string
+      repository_id:
+        description: AM repository id
+        required: false
+        type: string
+      suite:
+        description: APT suite (for example trixie or resolute)
+        required: false
+        type: string
+      action:
+        description: promote or withdraw
+        required: false
+        default: promote
+        type: choice
+        options: [promote, withdraw]
+      component:
+        description: APT component
+        required: false
+        default: main
+        type: string
+      packages:
+        description: Space/comma separated package queries
+        required: false
+        type: string
+      generation_id:
+        description: Optional AM publication generation id (default run id)
+        required: false
+        type: string
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: apt-release-signing
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    name: Request signature and publish APT generation
+    runs-on: ubuntu-latest
+    environment: apt-test-signing
+    permissions:
+      id-token: write
+    timeout-minutes: 90
+    env:
+      AM_BASE_URL: ${{ vars.AM_BASE_URL }}
+      SIGNER_BASE_URL: ${{ vars.SIGNER_BASE_URL }}
+      REGISTRY_ID: ${{ inputs.registry_id || vars.AM_REGISTRY_ID }}
+      REPOSITORY_ID: ${{ inputs.repository_id || vars.AM_REPOSITORY_ID }}
+      SUITE: ${{ inputs.suite || vars.AM_SUITE }}
+      ACTION: ${{ inputs.action || vars.AM_ACTION || 'promote' }}
+      COMPONENT: ${{ inputs.component || vars.AM_COMPONENT || 'main' }}
+      PACKAGES: ${{ inputs.packages || vars.AM_PACKAGES }}
+      GENERATION_ID: ${{ inputs.generation_id || '' }}
+      HOLD_TIMEOUT_SECONDS: ${{ vars.APT_HOLD_TIMEOUT_SECONDS || '1800' }}
+      POLL_SECONDS: ${{ vars.APT_POLL_SECONDS || '5' }}
+      CHANNEL: ${{ vars.APT_CHANNEL || 'test' }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      AM_PUBLISH_API_KEY: ${{ secrets.AM_PUBLISH_API_KEY }}
+      AM_CA_PEM: ${{ secrets.AM_CA_PEM }}
+      SIGNER_CA_PEM: ${{ secrets.SIGNER_CA_PEM }}
+    steps:
+      - name: Request signature from WP1 signer and publish through AM
+        run: |
+          python3 - <<'PY'
+          #!/usr/bin/env python3
+          """Publish an APT generation through AM and the WP1 signing service.
+
+          Secrets are read only from environment variables supplied by the protected
+          GitHub environment. TLS verification is mandatory; there is no verify-off
+          code path. No token or API key is printed.
+          """
+          import base64
+          import hashlib
+          import json
+          import os
+          import ssl
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+
+          def require(name):
+              value = os.environ.get(name, "").strip()
+              if not value:
+                  raise RuntimeError(f"required setting {name} is missing")
+              return value
+
+
+          def make_ssl_context(pem_env):
+              pem = os.environ.get(pem_env, "")
+              if not pem.strip():
+                  return ssl.create_default_context()
+              handle = tempfile.NamedTemporaryFile("w", prefix="apt-ca-", suffix=".pem", delete=False, encoding="utf-8")
+              try:
+                  handle.write(pem)
+                  handle.close()
+                  context = ssl.create_default_context(cafile=handle.name)
+              finally:
+                  try:
+                      os.unlink(handle.name)
+                  except OSError:
+                      pass
+              return context
+
+
+          def http_json(context, method, url, headers=None, payload=None, timeout=60):
+              data = None
+              request_headers = {"Accept": "application/json"}
+              if headers:
+                  request_headers.update(headers)
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  request_headers["Content-Type"] = "application/json"
+              request = urllib.request.Request(url, data=data, headers=request_headers, method=method)
+              try:
+                  with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+                      body = response.read(4 * 1024 * 1024)
+              except urllib.error.HTTPError as error:
+                  code = "unknown"
+                  try:
+                      payload = json.loads(error.read(64 * 1024).decode("utf-8", "replace"))
+                      code = payload.get("code", code)
+                  except Exception:
+                      pass
+                  raise RuntimeError(f"HTTP {error.code} {method} {url.split('?')[0]} code={code}") from None
+              except urllib.error.URLError as error:
+                  raise RuntimeError(f"transport error {method} {url.split('?')[0]}: {error.reason}") from None
+              if not body:
+                  return {}
+              return json.loads(body.decode("utf-8"))
+
+
+          def github_oidc_token(context):
+              url = require("ACTIONS_ID_TOKEN_REQUEST_URL")
+              request_token = require("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+              parsed = urllib.parse.urlparse(url)
+              query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+              query.append(("audience", "bilberry-apt-signer"))
+              url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query)))
+              request = urllib.request.Request(url, headers={
+                  "Authorization": "Bearer " + request_token,
+                  "Accept": "application/json",
+              })
+              try:
+                  with urllib.request.urlopen(request, timeout=30, context=context) as response:
+                      payload = json.loads(response.read(64 * 1024).decode("utf-8"))
+              except urllib.error.HTTPError as error:
+                  raise RuntimeError(f"GitHub OIDC token request failed with HTTP {error.code}") from None
+              except urllib.error.URLError as error:
+                  raise RuntimeError(f"GitHub OIDC token transport failed: {error.reason}") from None
+              token = payload.get("value", "")
+              if not token:
+                  raise RuntimeError("GitHub OIDC token response has no value")
+              return token
+
+
+          def main():
+              am_base = require("AM_BASE_URL").rstrip("/")
+              signer_base = require("SIGNER_BASE_URL").rstrip("/")
+              if not am_base.startswith("https://") or not signer_base.startswith("https://"):
+                  raise RuntimeError("AM_BASE_URL and SIGNER_BASE_URL must use https://; verify-off is not supported")
+              registry = require("REGISTRY_ID")
+              repository = require("REPOSITORY_ID")
+              suite = require("SUITE")
+              action = os.environ.get("ACTION", "promote").strip() or "promote"
+              component = os.environ.get("COMPONENT", "main").strip() or "main"
+              packages = [item for item in os.environ.get("PACKAGES", "").replace(",", " ").split() if item]
+              if not packages:
+                  raise RuntimeError("PACKAGES is required")
+              generation = os.environ.get("GENERATION_ID", "").strip() or f"{require('RUN_ID')}-{os.environ.get('RUN_ATTEMPT', '1')}"
+              am_key = require("AM_PUBLISH_API_KEY")
+              am_context = make_ssl_context("AM_CA_PEM")
+              signer_context = make_ssl_context("SIGNER_CA_PEM")
+              hold_timeout = int(os.environ.get("HOLD_TIMEOUT_SECONDS", "1800"))
+              poll_seconds = float(os.environ.get("POLL_SECONDS", "5"))
+              am_headers = {"Authorization": "Bearer " + am_key}
+              publications = f"{am_base}/api/v1/apt/repositories/{urllib.parse.quote(registry, safe='')}/{urllib.parse.quote(repository, safe='')}/publications"
+              publication_id = None
+              published = False
+              try:
+                  created = http_json(am_context, "POST", publications, am_headers, {
+                      "generation_id": generation, "suite": suite, "action": action,
+                      "component": component, "packages": packages,
+                  })
+                  publication_id = created.get("publication_id", "")
+                  if not publication_id:
+                      raise RuntimeError("AM did not return a publication_id")
+                  print(f"publication started: {publication_id} state={created.get('state')}")
+                  deadline = time.monotonic() + hold_timeout
+                  candidate = None
+                  while time.monotonic() < deadline:
+                      view = http_json(am_context, "GET", f"{publications}/{publication_id}", am_headers)
+                      state = view.get("state", "")
+                      if state == "awaiting_signature" and view.get("release_base64"):
+                          candidate = view
+                          break
+                      if state in ("failed", "timed_out", "cancelled"):
+                          raise RuntimeError(f"publication ended before signature: state={state} reason={view.get('reason', '')}")
+                      time.sleep(poll_seconds)
+                  if candidate is None:
+                      raise RuntimeError("timed out waiting for the AM release candidate")
+                  release = base64.b64decode(candidate["release_base64"], validate=True)
+                  sha256 = hashlib.sha256(release).hexdigest()
+                  sha512 = hashlib.sha512(release).hexdigest()
+                  if sha256 != candidate.get("release_sha256") or sha512 != candidate.get("release_sha512"):
+                      raise RuntimeError("AM candidate digest mismatch")
+                  expected_fingerprint = candidate.get("expected_key_fingerprint", "")
+                  if not expected_fingerprint:
+                      raise RuntimeError("AM did not provide the expected publisher key fingerprint")
+                  oidc_token = github_oidc_token(signer_context)
+                  idempotency_key = f"{require('RUN_ID')}-{os.environ.get('RUN_ATTEMPT', '1')}-{publication_id}-{sha256[:16]}"
+                  signer_headers = {
+                      "Authorization": "Bearer " + oidc_token,
+                      "Idempotency-Key": idempotency_key,
+                  }
+                  signed = http_json(signer_context, "POST", f"{signer_base}/v1/apt-release-signatures", signer_headers, {
+                      "schema": "bilberry.apt.release-signature.v1",
+                      "channel": os.environ.get("CHANNEL", "test").strip() or "test",
+                      "suite": suite,
+                      "release_sha256": sha256,
+                      "release_sha512": sha512,
+                      "release_base64": candidate["release_base64"],
+                  })
+                  if signed.get("release_sha256") != sha256 or signed.get("release_sha512") != sha512:
+                      raise RuntimeError("signer response digest mismatch")
+                  if signed.get("key_fingerprint") != expected_fingerprint:
+                      raise RuntimeError("signer key fingerprint does not match the AM pinned publisher key")
+                  if not signed.get("inrelease_base64") or not signed.get("release_gpg_base64"):
+                      raise RuntimeError("signer response is missing signatures")
+                  submitted = http_json(am_context, "POST", f"{publications}/{publication_id}/signature", am_headers, {
+                      "release_sha256": sha256,
+                      "release_sha512": sha512,
+                      "key_fingerprint": signed["key_fingerprint"],
+                      "inrelease_base64": signed["inrelease_base64"],
+                      "release_gpg_base64": signed["release_gpg_base64"],
+                  })
+                  print(f"signature submitted: {publication_id} state={submitted.get('state')}")
+                  while time.monotonic() < deadline:
+                      view = http_json(am_context, "GET", f"{publications}/{publication_id}", am_headers)
+                      state = view.get("state", "")
+                      if state == "published":
+                          published = True
+                          print(f"publication published: {publication_id} suite={suite}")
+                          return 0
+                      if state in ("failed", "timed_out", "cancelled"):
+                          raise RuntimeError(f"publication failed: state={state} reason={view.get('reason', '')}")
+                      time.sleep(poll_seconds)
+                  raise RuntimeError("timed out waiting for publication completion")
+              finally:
+                  if publication_id and not published:
+                      try:
+                          http_json(am_context, "POST", f"{publications}/{publication_id}/cancel", am_headers, {}, timeout=15)
+                      except Exception:
+                          pass
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception as error:
+                  print(f"publish failed: {error}", file=sys.stderr)
+                  sys.exit(1)
+          PY
