@@ -19,11 +19,11 @@ verification and publication.
 
 ## Workflow contract
 
-1. Trigger: `workflow_dispatch` (A1 test path; `refs/heads/main`,
-   `event_name: workflow_dispatch`) or `release: [published]` (future gate;
-   requires the signer allowlist to include event `release` and an approved
-   `refs/tags/...` ref before use). No `pull_request_target`, no self-hosted
-   runners, no third-party actions.
+1. Trigger: `workflow_dispatch` only for A1 (`refs/heads/main`,
+   `event_name: workflow_dispatch`). `release: [published]` is deliberately
+   not present in the A1 workflow; a future release trigger would require a
+   reviewed signer allowlist change (event `release` and the exact tag ref).
+   No `pull_request_target`, no self-hosted runners, no third-party actions.
 2. Job environment `apt-test-signing` (protected environment; required
    reviewers Adam + deputy configured in GitHub repository settings; the job
    pauses for approval before any secret/OIDC token is exposed).
@@ -60,16 +60,11 @@ and Graham review.
 | `sub` | `repo:bilberrysoftware/bilberry-release:environment:apt-test-signing` |
 | `job_workflow_ref` | `bilberrysoftware/bilberry-release/.github/workflows/apt-release-sign.yml@refs/heads/main` |
 | `workflow_ref` | `bilberrysoftware/bilberry-release/.github/workflows/apt-release-sign.yml@refs/heads/main` |
-| `job_workflow_sha` / `workflow_sha` | Workflow commit pin: `79469fbae3d0be33c1869d784f3fed6060a5037d` (pin this exact commit; any commit that changes the workflow file requires a new audited pin. README-only commits do not change the workflow file.) |
+| `job_workflow_sha` / `workflow_sha` | Pin the final frozen workflow commit SHA reported separately by Cloud-Art-Dev after this cleanup; do not embed a self-referential commit SHA here. Every new commit changes the claim, so freeze and pin once. |
 | `ref` | `refs/heads/main` |
 | `event_name` | `workflow_dispatch` |
 | `runner_environment` | `github-hosted` |
 | `repository_visibility` | `public` |
-
-For a `release` trigger the token uses `event_name: release` and
-`ref: refs/tags/<tag>`; those values are deliberately **not** enabled in the
-A1 test pin. A future release pin must add the exact tag ref/event to the
-signer allowlist.
 
 ## GitHub settings required before running
 
@@ -80,12 +75,12 @@ These are repository/environment settings, not workflow-file configuration:
   self-review, deployment branches restricted to `main`. This is available on
   public repositories on GitHub Free.
 - Environment-scoped secrets (only accessible after reviewer approval):
-  - `AM_PUBLISH_API_KEY` — publish-scoped AM API key (`artefact:publish`,
-    registry/repository scoped, scheduled rotation; **not** a signing secret
-    and never a signing key).
-  - `AM_CA_PEM` and/or `SIGNER_CA_PEM` — optional public CA certificates for
-    the test-channel private CA/tunnel CA; leave unset to use GitHub runner
-    system trust. The workflow never disables TLS verification.
+  - `AM_PUBLISH_API_KEY` — the **only** protected-environment secret:
+    publish-scoped AM API key (`artefact:publish`, registry/repository scoped,
+    scheduled rotation; **not** a signing secret and never a signing key).
+  - There are no CA PEM secrets; the test channel uses a public CA trusted by
+    the GitHub runner (for example a tunnel-provided CA). The workflow never
+    disables TLS verification and has no verify-off path.
   - There are no signing secrets or key material in GitHub; the signing key
     stays on the dedicated signer token.
 - Repository variables: `AM_BASE_URL`, `SIGNER_BASE_URL` (both must be
@@ -95,8 +90,7 @@ These are repository/environment settings, not workflow-file configuration:
   `APT_HOLD_TIMEOUT_SECONDS` (default `1800`), `APT_POLL_SECONDS` (default
   `5`).
 - `workflow_dispatch` inputs override registry/repository/suite/action/
-  component/packages/generation; `release` events use the repository variables
-  above.
+  component/packages/generation; repository variables provide defaults.
 - Branch protection/CODEOWNERS for `main`, no `pull_request_target`, default
   workflow `permissions: {}` (the sign job requests only `id-token: write`),
   and a create-only tag ruleset (block tag update/delete and restrict tag

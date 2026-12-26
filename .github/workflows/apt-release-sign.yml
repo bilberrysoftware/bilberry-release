@@ -2,9 +2,10 @@ name: APT release signing
 
 # Public workflow-only repository. No third-party actions are used here; if any
 # action is added later it must be pinned to a full commit SHA and reviewed.
-# The only GitHub-stored credentials are the protected-environment secrets
-# AM_PUBLISH_API_KEY (publish-scoped AM API key) and optional CA PEMs; there
-# are no signing keys or signing secrets in this repository or in GitHub.
+# The only protected-environment secret is AM_PUBLISH_API_KEY (publish-scoped
+# AM API key; not a signing key). No signing keys or signing secrets exist in
+# this repository or in GitHub. TLS verification is mandatory; there is no
+# verify-off path.
 
 on:
   workflow_dispatch:
@@ -40,8 +41,6 @@ on:
         description: Optional AM publication generation id (default run id)
         required: false
         type: string
-  release:
-    types: [published]
 
 permissions: {}
 
@@ -73,8 +72,6 @@ jobs:
       RUN_ID: ${{ github.run_id }}
       RUN_ATTEMPT: ${{ github.run_attempt }}
       AM_PUBLISH_API_KEY: ${{ secrets.AM_PUBLISH_API_KEY }}
-      AM_CA_PEM: ${{ secrets.AM_CA_PEM }}
-      SIGNER_CA_PEM: ${{ secrets.SIGNER_CA_PEM }}
     steps:
       - name: Request signature from WP1 signer and publish through AM
         run: |
@@ -92,7 +89,6 @@ jobs:
           import os
           import ssl
           import sys
-          import tempfile
           import time
           import urllib.error
           import urllib.parse
@@ -106,21 +102,10 @@ jobs:
               return value
 
 
-          def make_ssl_context(pem_env):
-              pem = os.environ.get(pem_env, "")
-              if not pem.strip():
-                  return ssl.create_default_context()
-              handle = tempfile.NamedTemporaryFile("w", prefix="apt-ca-", suffix=".pem", delete=False, encoding="utf-8")
-              try:
-                  handle.write(pem)
-                  handle.close()
-                  context = ssl.create_default_context(cafile=handle.name)
-              finally:
-                  try:
-                      os.unlink(handle.name)
-                  except OSError:
-                      pass
-              return context
+          def make_ssl_context():
+              # TLS verification is mandatory; no verify-off path exists. Private-CA
+              # test channels use a tunnel-provided public CA trusted by the runner.
+              return ssl.create_default_context()
 
 
           def http_json(context, method, url, headers=None, payload=None, timeout=60):
@@ -189,8 +174,8 @@ jobs:
                   raise RuntimeError("PACKAGES is required")
               generation = os.environ.get("GENERATION_ID", "").strip() or f"{require('RUN_ID')}-{os.environ.get('RUN_ATTEMPT', '1')}"
               am_key = require("AM_PUBLISH_API_KEY")
-              am_context = make_ssl_context("AM_CA_PEM")
-              signer_context = make_ssl_context("SIGNER_CA_PEM")
+              am_context = make_ssl_context()
+              signer_context = make_ssl_context()
               hold_timeout = int(os.environ.get("HOLD_TIMEOUT_SECONDS", "1800"))
               poll_seconds = float(os.environ.get("POLL_SECONDS", "5"))
               am_headers = {"Authorization": "Bearer " + am_key}
